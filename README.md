@@ -134,90 +134,189 @@ Capstone-repository/
 
 ## Installation
 
-### 1. Clone the Repository
+Download the assets from the [Releases section](https://github.com/KrishM02/Capstone-repository/releases).
+
+| Asset | Purpose |
+| --- | --- |
+| `deployment.zip` | Portable inference code, configuration and exported models for a fresh Linux installation. |
+| `firewall-rootfs.tar.gz` | Experimental Linux root filesystem bundle for a quick, isolated environment smoke test. |
+| `torch-2.6.0+cpu-cp312-cp312-linux_x86_64.whl` (if provided) | Optional CPU-only PyTorch wheel for Python 3.12 on x86-64 Linux. |
+
+## Method 1 — Deploy using `deployment.zip`
+
+### Prerequisites
+
+- Ubuntu 24.04 or a compatible x86-64 Linux VM with Python 3.12.
+- Administrative access for network namespaces and packet capture.
+- Recommended: 4 GB RAM and 20 GB free disk space for a fresh lab installation.
+- Windows users: use a Linux VM, or a Linux-capable environment that supports network namespaces and capture privileges.
+
+### 1. Install system dependencies
 
 ```bash
-git clone https://github.com/KrishM02/Capstone-repository.git
-
-cd Capstone-repository
+sudo apt update
+sudo apt install -y python3 python3-venv unzip iproute2 iputils-ping tshark nftables tcpdump curl socat
 ```
 
-### 2. Create a Virtual Environment
+### 2. Extract the release and install CPU dependencies
+
+Download `deployment.zip` into your Linux home directory. Inspect the ZIP layout before extracting:
 
 ```bash
-python -m venv venv
-source venv/bin/activate
+cd "$HOME"
+unzip -l deployment.zip
+unzip deployment.zip
+cd "$HOME/deployment"
+python3 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install --no-cache-dir torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+.venv/bin/python -m pip install --no-cache-dir numpy
+.venv/bin/python -m pip check
+.venv/bin/python -c 'import torch, numpy; print(torch.__version__)'
 ```
 
-### 3. Install Dependencies
+If the ZIP contains files directly rather than a `deployment/` directory, extract it using `unzip deployment.zip -d "$HOME/deployment"` instead. Review `requirements.txt` for additional dependencies if the release changes.
+
+If the PyTorch CPU index is unavailable, download the compatible CPU wheel from Releases (if provided), then install it using:
 
 ```bash
-pip install numpy pandas scikit-learn torch matplotlib shap
+.venv/bin/python -m pip install --no-cache-dir "$HOME/torch-2.6.0+cpu-cp312-cp312-linux_x86_64.whl"
 ```
 
-## Dataset Setup
+Avoid installing unrestricted `torch` from the default PyPI index on a storage-limited CPU lab: CUDA dependencies can consume several gigabytes. This caused a disk-space failure during the original cloud deployment.
 
-Download the datasets from their respective sources:
-
-- [Edge-IIoTset](https://www.kaggle.com/datasets/mohamedamineferrag/edge-iiotset-dataset)
-- [CIC-IDS2017](https://www.unb.ca/cic/datasets/ids-2017.html)
-
-Place the extracted datasets in their corresponding directories:
+### 3. Create the isolated network test lab
 
 ```text
-data/
-├── edge_iiotset/
-└── cicids2017/
+host-a                 router                         host-b
+10.10.1.2/24           10.10.1.1 | 10.10.2.1          10.10.2.2/24
+veth-a <-------------> veth-ra   | veth-rb <--------> veth-b
+                        ML IDS                         HTTP :8080
 ```
 
-## Usage
-
-### 1. Model Training and Evaluation
-
-Train the models on both datasets:
+Save the following as `setup_network.sh` in your home directory. Run it only in a dedicated lab where these namespace and interface names are unused.
 
 ```bash
-python main.py
+#!/usr/bin/env bash
+set -euo pipefail
+ip netns add host-a
+ip netns add host-b
+ip netns add router
+ip link add veth-a type veth peer name veth-ra
+ip link add veth-b type veth peer name veth-rb
+ip link set veth-a netns host-a
+ip link set veth-ra netns router
+ip link set veth-b netns host-b
+ip link set veth-rb netns router
+ip -n host-a addr add 10.10.1.2/24 dev veth-a
+ip -n router addr add 10.10.1.1/24 dev veth-ra
+ip -n host-b addr add 10.10.2.2/24 dev veth-b
+ip -n router addr add 10.10.2.1/24 dev veth-rb
+for ns in host-a host-b router; do
+    ip -n "$ns" link set lo up
+done
+ip -n host-a link set veth-a up
+ip -n host-b link set veth-b up
+ip -n router link set veth-ra up
+ip -n router link set veth-rb up
+ip -n host-a route add default via 10.10.1.1
+ip -n host-b route add default via 10.10.2.1
+ip netns exec router sysctl -w net.ipv4.ip_forward=1
 ```
-
-To select specific datasets:
 
 ```bash
-python main.py --datasets edge cic
+sudo bash "$HOME/setup_network.sh"
+sudo ip netns exec host-a ping -c 3 10.10.2.2
 ```
 
-For Edge-IIoTset only:
+### 4. Configure and start the firewall
+
+From the deployment directory, inspect `config.json`. Set the active model to `cic_ids2017`, capture interface to `veth-ra`, and firewall mode to `monitor`. Retain the existing model paths and keep `feature_extractor_verified` false. Do not override the model's preprocessing validation metadata.
+
+For older releases, correct the TShark reset flag if necessary:
 
 ```bash
-python main.py --datasets edge
+sed -i 's/tcp\.flags\.rst/tcp.flags.reset/g; s/flags("rst",/flags("reset",/g' feature_extractor.py
 ```
 
-### 2. Testing Environment
-
-After training the models, the trained checkpoints are tested in a separate testing environment.
-
-The `prepare.sh` script is used to prepare this environment before executing the testing workflow.
+Start the firewall in terminal 1:
 
 ```bash
-chmod +x prepare.sh
-./prepare.sh
+cd "$HOME/deployment"
+sudo ip netns exec router "$PWD/.venv/bin/python" -u "$PWD/firewall.py"
 ```
 
-This stage allows the trained models to be tested separately from the training pipeline.
+Use a dedicated lab VM; this command runs the deployment code with administrative privileges.
 
-### 3. Model Export
+## Method 2 — Quick smoke test using `firewall-rootfs.tar.gz`
 
-The repository also provides `export_models.py` to export trained models into TorchScript format.
+The root filesystem bundle contains selected Linux directories, installed Python libraries, deployment artifacts and lab scripts from the original Prepare.sh environment. It is not a complete VM image, a Docker image export or a snapshot of running processes. Network namespaces must be recreated.
+
+**Publisher prerequisite:** publish only a reviewed, sanitized archive. The original filesystem backup includes `/etc` and may contain password hashes, host keys, tokens or other sensitive files. Do not publish the original unsanitized archive to a public release. Verify that the sanitized artifact still imports and runs before distributing it.
+
+### 1. Import into Docker
+
+Use Docker Engine in a disposable Linux VM (x86-64). Docker Desktop may have additional namespace or privileged-container limitations. Import only a trusted archive; do not extract it over your host filesystem.
 
 ```bash
-python export_models.py
+gzip -t firewall-rootfs.tar.gz
+tar -tzf firewall-rootfs.tar.gz | head -30
+docker import --platform linux/amd64 firewall-rootfs.tar.gz ml-firewall-lab:quicktest
 ```
 
-Exported models are stored under:
+### 2. Start an isolated test container
 
-```text
-deployment/models/
+```bash
+docker run -dit --privileged --network none --name ml-firewall-lab ml-firewall-lab:quicktest /bin/bash
+docker exec -it ml-firewall-lab /bin/bash
 ```
+
+Privileged mode is used here for namespace creation and capture. It substantially reduces container isolation; use only a trusted image inside a disposable VM. Do not mount host directories or the Docker socket.
+
+Inside the container:
+
+```bash
+export HOME=/home/preparesh
+export PYTHONPATH="$HOME/.local/lib/python3.12/site-packages"
+mkdir -p /run/netns /tmp
+chmod 1777 /tmp
+python3 -c 'import torch, numpy; print(torch.__version__)'
+command -v ip tshark nft
+bash "$HOME/setup_network.sh"
+ip netns exec host-a ping -c 3 10.10.2.2
+cd "$HOME/deployment"
+```
+
+Check that `config.json` uses monitor mode and `veth-ra`. Then start the firewall:
+
+```bash
+ip netns exec router python3 -u firewall.py
+```
+
+### 3. Run the HTTP smoke test
+
+In a second host terminal:
+
+```bash
+docker exec -it ml-firewall-lab /bin/bash
+```
+
+Inside it:
+
+```bash
+mkdir -p /home/preparesh/target-server
+printf 'ML Firewall Test - Connection Successful\n' > /home/preparesh/target-server/index.html
+ip netns exec host-b python3 -m http.server 8080 --bind 10.10.2.2 --directory /home/preparesh/target-server
+```
+
+In a third host terminal:
+
+```bash
+docker exec ml-firewall-lab ip netns exec host-a curl -v http://10.10.2.2:8080
+```
+
+Inspect the firewall output in the first terminal. If the imported filesystem lacks required files, libraries or namespace support, use Method 1 instead. The archive-import workflow is experimental and requires validation against the published asset.
+
 
 ## Configuration
 
